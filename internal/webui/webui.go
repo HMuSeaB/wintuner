@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/HMuSeaB/wintuner/internal/autostart"
+	"github.com/HMuSeaB/wintuner/internal/ctxmenu"
 	"github.com/HMuSeaB/wintuner/internal/diag"
 	"github.com/HMuSeaB/wintuner/internal/elevate"
 	"github.com/HMuSeaB/wintuner/internal/inject"
@@ -95,6 +96,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/repeated", s.guard(s.handleRepeated))
 	mux.HandleFunc("/api/reveal", s.guard(s.handleReveal))
 	mux.HandleFunc("/api/clean-candidates", s.guard(s.handleCleanCandidates))
+	mux.HandleFunc("/api/ctxmenu", s.guard(s.handleCtxMenuToggle))
 	mux.HandleFunc("/api/restart-explorer", s.guard(s.handleRestartExplorer))
 	mux.HandleFunc("/api/kill", s.guard(s.handleKill))
 	mux.HandleFunc("/api/elevate", s.guard(s.handleElevate))
@@ -227,6 +229,7 @@ type State struct {
 	Overlays   []overlays.Item   `json:"overlays"`
 	Injections []inject.Provider `json:"injections"`
 	Items      []autostart.Item  `json:"items"`
+	CtxMenu    []ctxmenu.Item    `json:"ctxMenu"`
 	// Warnings 收集各来源读失败的原因，界面上要如实显示，
 	// 不能让用户以为"没列出就是没有"。
 	Warnings []string `json:"warnings"`
@@ -249,6 +252,13 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		st.Injections = v
 	} else {
 		st.Warnings = append(st.Warnings, "Winsock 提供程序读取失败: "+err.Error())
+	}
+
+	// 右键菜单不需要提权就能读（多数项在 HKCU 下）。
+	if v, err := ctxmenu.List(); err == nil {
+		st.CtxMenu = v
+	} else {
+		st.Warnings = append(st.Warnings, "右键菜单读取失败: "+err.Error())
 	}
 
 	// 启动项扫描较慢（要跑 schtasks、枚举上千个服务子键），
@@ -381,6 +391,42 @@ func (s *Server) handleDiag(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, res)
+}
+
+// handleCtxMenuToggle 隐藏 / 还原一条右键菜单项。
+//
+// 用 LegacyDisable 实现隐藏（原键不动），所以还原只要删掉那个值，
+// 不存在"重建注册表键丢数据"的风险。
+func (s *Server) handleCtxMenuToggle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "只接受 POST")
+		return
+	}
+	var req toggleRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体无法解析")
+		return
+	}
+	if req.ID == "" {
+		writeErr(w, http.StatusBadRequest, "缺少标识")
+		return
+	}
+
+	var err error
+	if req.Enable {
+		err = ctxmenu.Show(req.ID)
+	} else {
+		err = ctxmenu.Hide(req.ID)
+	}
+	if err != nil {
+		msg := err.Error()
+		if !elevate.IsAdmin() && strings.Contains(strings.ToLower(msg), "access is denied") {
+			msg = "需要管理员权限：请以管理员身份重新运行 wintuner"
+		}
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	s.handleState(w, r)
 }
 
 // killRequest 请求结束一组同名进程。

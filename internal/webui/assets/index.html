@@ -205,6 +205,7 @@
     <button class="tab active" data-tab="startup">启动项</button>
     <button class="tab" data-tab="overlay">图标角标</button>
     <button class="tab" data-tab="inject">进程注入</button>
+    <button class="tab" data-tab="ctxmenu">右键菜单</button>
     <button class="tab" data-tab="diag">诊断</button>
   </div>
 
@@ -249,6 +250,20 @@
         改 DLL 名字即可禁用，比改注册表目录安全。
       </p>
       <div id="inject-body"></div>
+    </section>
+  </div>
+
+  <!-- 右键菜单 -->
+  <div class="pane" id="pane-ctxmenu" hidden>
+    <section>
+      <h2>文件夹右键菜单</h2>
+      <p class="hint" style="margin:0 0 12px">
+        这些是右键点文件夹（或空白处）时出现的项。
+        <b>隐藏用的是 Windows 自己的开关</b>（LegacyDisable），
+        原注册表项一个字都不动——想还原只需把那个开关去掉，
+        不存在"重建注册表丢数据"的风险。
+      </p>
+      <div id="ctxmenu-body"></div>
     </section>
   </div>
 
@@ -416,6 +431,147 @@
     var dir = (state && state.parkingDir) || "";
     if (!dir) { toast("存放目录未知", "bad"); return; }
     reveal({ path: dir, kind: "dir" });
+  }
+
+  // ---------- 右键菜单 ----------
+
+  // 一条都不该动的系统项：这些是 Windows 自带功能，隐藏了会缺胳膊少腿。
+  var CTX_KEEP = {
+    "open": 1, "opennewprocess": 1, "opennewtab": 1, "opennewwindow": 1,
+    "explore": 1, "find": 1, "cmd": 1, "powershell": 1, "pintohome": 1,
+    "Library Location": 1, "Sharing": 1, "WorkFolders": 1,
+    "EncryptionMenu": 1, "EPP": 1, "UpdateEncryptionSettings": 1,
+    "PintoStartScreen": 1, "print": 1, "printto": 1, "edit": 1
+  };
+
+  function renderCtxMenu() {
+    var box = document.getElementById("ctxmenu-body");
+    clear(box);
+
+    var all = state.ctxMenu || [];
+    if (!all.length) {
+      box.appendChild(el("div", { class: "hint", text: "没有扫描到右键菜单项。" }));
+      return;
+    }
+
+    var on = all.filter(function (i) { return i.enabled; });
+    var off = all.filter(function (i) { return !i.enabled; });
+
+    // 第三方项按来源归组：用户要清的就是这些。
+    var third = on.filter(function (i) { return !i.system; });
+    var sysOn = on.filter(function (i) { return i.system; });
+
+    box.appendChild(el("div", { class: "stat" }, [
+      el("div", {}, [
+        el("div", { class: "k", text: "第三方项" }),
+        el("div", { class: "v", text: String(third.length) })
+      ]),
+      el("div", {}, [
+        el("div", { class: "k", text: "系统自带" }),
+        el("div", { class: "v", text: String(sysOn.length) })
+      ]),
+      el("div", {}, [
+        el("div", { class: "k", text: "已隐藏" }),
+        el("div", { class: "v", text: String(off.length) })
+      ])
+    ]));
+
+    // ---- 第三方：按来源归组，这是重点 ----
+    if (third.length) {
+      var byVendor = {};
+      third.forEach(function (i) {
+        (byVendor[i.vendor] = byVendor[i.vendor] || []).push(i);
+      });
+
+      // 项数多的排前面：它们对菜单长度贡献最大。
+      Object.keys(byVendor).sort(function (a, b) {
+        return byVendor[b].length - byVendor[a].length;
+      }).forEach(function (v) {
+        var g = byVendor[v];
+        box.appendChild(el("div", { class: "src-group" }, [
+          el("div", { class: "src-head" }, [
+            el("span", { class: "src-name", text: v }),
+            el("span", { class: "src-count", text: g.length + " 项" })
+          ]),
+          el("table", {}, [
+            el("thead", {}, [el("tr", {}, [
+              el("th", { text: "菜单文字" }), el("th", { text: "出现位置" }),
+              el("th", { text: "范围" }), el("th", { text: "操作" })
+            ])]),
+            el("tbody", {}, g.map(function (i) { return ctxRow(i); }))
+          ])
+        ]));
+      });
+    } else {
+      box.appendChild(el("div", { class: "note ok", text: "没有第三方右键菜单项。" }));
+    }
+
+    // ---- 系统自带：折叠，免得干扰 ----
+    if (sysOn.length) {
+      box.appendChild(el("details", { class: "fold" }, [
+        el("summary", {}, [
+          document.createTextNode("系统自带（" + sysOn.length + " 项）"),
+          el("span", { class: "sub", style: "margin-left:10px;font-weight:400",
+            text: "Windows 自己的功能，建议别动" })
+        ]),
+        el("table", { style: "margin-top:14px" }, [
+          el("thead", {}, [el("tr", {}, [
+            el("th", { text: "菜单文字" }), el("th", { text: "出现位置" }),
+            el("th", { text: "范围" }), el("th", { text: "操作" })
+          ])]),
+          el("tbody", {}, sysOn.map(function (i) { return ctxRow(i); }))
+        ])
+      ]));
+    }
+
+    // ---- 已隐藏：还原入口，必须在这一页 ----
+    if (off.length) {
+      box.appendChild(el("details", { class: "fold", id: "ctx-disabled" }, [
+        el("summary", {}, [
+          document.createTextNode("已隐藏的（" + off.length + " 项）"),
+          el("span", { class: "sub", style: "margin-left:10px;font-weight:400",
+            text: "点「恢复」就回来了" })
+        ]),
+        el("table", { style: "margin-top:14px" }, [
+          el("thead", {}, [el("tr", {}, [
+            el("th", { text: "菜单文字" }), el("th", { text: "出现位置" }),
+            el("th", { text: "范围" }), el("th", { text: "操作" })
+          ])]),
+          el("tbody", {}, off.map(function (i) { return ctxRow(i); }))
+        ])
+      ]));
+    }
+  }
+
+  function ctxRow(i) {
+    return el("tr", {}, [
+      el("td", { class: "name", text: i.label }),
+      el("td", { class: "cmd", text: i.where }),
+      el("td", {}, [pill(i.scope, "info")]),
+      el("td", { class: "ops" }, [
+        i.enabled
+          ? el("button", { class: "sm danger", text: "隐藏",
+              onclick: function () { ctxToggle(i, false); } })
+          : el("button", { class: "sm", text: "恢复",
+              onclick: function () { ctxToggle(i, true); } })
+      ])
+    ]);
+  }
+
+  function ctxToggle(item, enable) {
+    if (busy) return;
+    busy = true;
+    api("/api/ctxmenu", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: item.id, enable: enable })
+    }).then(function (st) {
+      state = st;
+      renderCtxMenu();
+      toast(item.label + (enable ? " 已恢复" : " 已隐藏") + "（重开资源管理器后生效）", "ok");
+    }).catch(function (e) {
+      toast(e.message, "bad");
+    }).then(function () { busy = false; });
   }
 
   // ---------- 顶部与提示条 ----------
@@ -1022,6 +1178,7 @@
       renderOverlays();
       loadCleanCandidates();
       renderInjections();
+      renderCtxMenu();
     });
   }
 
@@ -1039,6 +1196,7 @@
       renderOverlays();
       loadCleanCandidates();
       renderInjections();
+      renderCtxMenu();
       toast(label + (enable ? " 已启用" : " 已禁用"), "ok");
     }).catch(function (e) {
       toast(e.message, "bad");
@@ -1066,7 +1224,7 @@
       });
     });
     chain.then(function () {
-      renderBanner(); renderOverlays(); loadCleanCandidates(); renderInjections();
+      renderBanner(); renderOverlays(); loadCleanCandidates(); renderCtxMenu(); renderInjections();
       toast("已" + (enable ? "启用" : "禁用") + " " + targets.length + " 项", "ok");
     }).catch(function (e) {
       toast(e.message, "bad");
