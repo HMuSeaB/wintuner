@@ -97,6 +97,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/reveal", s.guard(s.handleReveal))
 	mux.HandleFunc("/api/clean-candidates", s.guard(s.handleCleanCandidates))
 	mux.HandleFunc("/api/ctxmenu", s.guard(s.handleCtxMenuToggle))
+	mux.HandleFunc("/api/menu-style", s.guard(s.handleMenuStyle))
 	mux.HandleFunc("/api/restart-explorer", s.guard(s.handleRestartExplorer))
 	mux.HandleFunc("/api/kill", s.guard(s.handleKill))
 	mux.HandleFunc("/api/elevate", s.guard(s.handleElevate))
@@ -223,13 +224,14 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 
 // State 是界面首屏所需的全部数据。
 type State struct {
-	Version    string            `json:"version"`
-	Admin      bool              `json:"admin"`
-	ParkingDir string            `json:"parkingDir"`
-	Overlays   []overlays.Item   `json:"overlays"`
-	Injections []inject.Provider `json:"injections"`
-	Items      []autostart.Item  `json:"items"`
-	CtxMenu    []ctxmenu.Item    `json:"ctxMenu"`
+	Version    string             `json:"version"`
+	Admin      bool               `json:"admin"`
+	ParkingDir string             `json:"parkingDir"`
+	Overlays   []overlays.Item    `json:"overlays"`
+	Injections []inject.Provider  `json:"injections"`
+	Items      []autostart.Item   `json:"items"`
+	CtxMenu    []ctxmenu.Item     `json:"ctxMenu"`
+	MenuStyle  ctxmenu.StyleState `json:"menuStyle"`
 	// Warnings 收集各来源读失败的原因，界面上要如实显示，
 	// 不能让用户以为"没列出就是没有"。
 	Warnings []string `json:"warnings"`
@@ -259,6 +261,12 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		st.CtxMenu = v
 	} else {
 		st.Warnings = append(st.Warnings, "右键菜单读取失败: "+err.Error())
+	}
+
+	if v, err := ctxmenu.ReadStyle(); err == nil {
+		st.MenuStyle = v
+	} else {
+		st.Warnings = append(st.Warnings, "菜单样式读取失败: "+err.Error())
 	}
 
 	// 启动项扫描较慢（要跑 schtasks、枚举上千个服务子键），
@@ -424,6 +432,37 @@ func (s *Server) handleCtxMenuToggle(w http.ResponseWriter, r *http.Request) {
 			msg = "需要管理员权限：请以管理员身份重新运行 wintuner"
 		}
 		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	s.handleState(w, r)
+}
+
+// styleRequest 请求切换右键菜单样式。
+type styleRequest struct {
+	// Classic 为 true 切到旧版完整菜单，false 切回 Win11 默认。
+	Classic bool `json:"classic"`
+	// AllUsers 为 true 时同时改 HKLM（影响这台机器的所有用户）。
+	AllUsers bool `json:"allUsers"`
+}
+
+// handleMenuStyle 切换右键菜单的显示样式。
+func (s *Server) handleMenuStyle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "只接受 POST")
+		return
+	}
+	var req styleRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体无法解析")
+		return
+	}
+
+	style := ctxmenu.StyleDefault
+	if req.Classic {
+		style = ctxmenu.StyleClassic
+	}
+	if err := ctxmenu.SetStyle(style, req.AllUsers); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	s.handleState(w, r)

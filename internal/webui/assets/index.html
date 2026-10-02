@@ -121,6 +121,15 @@
   .clean-row .sub { color: var(--dim); font-size: 12.5px; }
   .warn-text { color: var(--yellow) !important; }
 
+  /* 菜单样式的作用域单选：像一个内联控件组 */
+  label.chk {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 12.5px; color: var(--dim); cursor: pointer;
+    padding: 0 4px;
+  }
+  label.chk input { cursor: pointer; margin: 0; }
+  label.chk:hover { color: var(--text); }
+
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th {
     text-align: left; font-weight: 600; color: var(--faint); font-size: 11.5px;
@@ -256,12 +265,22 @@
   <!-- 右键菜单 -->
   <div class="pane" id="pane-ctxmenu" hidden>
     <section>
-      <h2>文件夹右键菜单</h2>
+      <h2>菜单样式</h2>
       <p class="hint" style="margin:0 0 12px">
-        这些是右键点文件夹（或空白处）时出现的项。
+        Win11 的右键菜单默认只显示常用项，其余收在「显示更多选项」里。
+        这里可以切换成旧版的完整菜单——所有项直接列出来，不用多点一次。
+        <b>改的只是一个注册表值，不动任何文件</b>，随时可以切回来。
+      </p>
+      <div id="style-box"></div>
+    </section>
+
+    <section>
+      <h2>菜单内容</h2>
+      <p class="hint" style="margin:0 0 12px">
+        下面这些是右键点文件夹（或空白处）时出现的项。
         <b>隐藏用的是 Windows 自己的开关</b>（LegacyDisable），
         原注册表项一个字都不动——想还原只需把那个开关去掉，
-        不存在"重建注册表丢数据"的风险。
+        不存在「重建注册表丢数据」的风险。
       </p>
       <div id="ctxmenu-body"></div>
     </section>
@@ -435,14 +454,80 @@
 
   // ---------- 右键菜单 ----------
 
-  // 一条都不该动的系统项：这些是 Windows 自带功能，隐藏了会缺胳膊少腿。
-  var CTX_KEEP = {
-    "open": 1, "opennewprocess": 1, "opennewtab": 1, "opennewwindow": 1,
-    "explore": 1, "find": 1, "cmd": 1, "powershell": 1, "pintohome": 1,
-    "Library Location": 1, "Sharing": 1, "WorkFolders": 1,
-    "EncryptionMenu": 1, "EPP": 1, "UpdateEncryptionSettings": 1,
-    "PintoStartScreen": 1, "print": 1, "printto": 1, "edit": 1
-  };
+  // renderStyle 画菜单样式开关。
+  function renderStyle() {
+    var box = document.getElementById("style-box");
+    clear(box);
+    var st = (state && state.menuStyle) || {};
+    var isClassic = !!st.classic;
+
+    // 作用域的勾选默认按当前状态来，用户可改。
+    // HKLM 影响所有用户，是需要明确同意的边界，所以默认不勾。
+    var scope = el("label", { class: "chk" }, [
+      el("input", { type: "radio", name: "style-scope", value: "hkcu", checked: true }),
+      document.createTextNode(" 仅当前用户")
+    ]);
+    var scopeAll = el("label", { class: "chk" }, [
+      el("input", { type: "radio", name: "style-scope", value: "hklm" }),
+      document.createTextNode(" 所有用户")
+    ]);
+
+    // 说明当前两个作用域各自的状态——用户改完要知道覆盖了谁。
+    var note = el("div", { class: "hint", style: "margin:10px 0 0" }, [
+      document.createTextNode(
+        "当前：" + (isClassic ? "旧版完整菜单" : "Win11 默认菜单") + "　·　" +
+        "当前用户：" + (st.hkcu ? "已启用旧版" : "未设置") + "　·　" +
+        "所有用户：" + (st.hklm ? "已启用旧版" : "未设置")
+      )
+    ]);
+
+    box.appendChild(el("div", { class: "row" }, [
+      el("button", {
+        class: isClassic ? "" : "primary",
+        text: "切到旧版完整菜单",
+        disabled: isClassic,
+        onclick: function () { applyStyle(true, currentScope()); }
+      }),
+      el("button", {
+        class: isClassic ? "primary" : "",
+        text: "切回 Win11 默认",
+        disabled: !isClassic,
+        onclick: function () { applyStyle(false, currentScope()); }
+      }),
+      el("span", { style: "margin-left:8px" }, [scope, scopeAll])
+    ]));
+    box.appendChild(note);
+    box.appendChild(el("p", { class: "hint", style: "margin:8px 0 0" }, [
+      document.createTextNode("改完需要重开资源管理器才生效——上面「诊断」页有「重启资源管理器」按钮。")
+    ]));
+  }
+
+  function currentScope() {
+    var r = document.querySelector('input[name="style-scope"]:checked');
+    return r && r.value === "hklm";
+  }
+
+  function applyStyle(classic, allUsers) {
+    if (busy) return;
+    if (allUsers && !confirm("将改「所有用户」的设置。\n\n这会影响到这台机器上的每一个账户，且需要管理员权限。继续？")) {
+      return;
+    }
+    busy = true;
+    api("/api/menu-style", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ classic: classic, allUsers: allUsers })
+    }).then(function (st) {
+      state = st;
+      renderStyle();
+      toast(classic ? "已切到旧版完整菜单" : "已切回 Win11 默认菜单", "ok");
+    }).catch(function (e) {
+      toast(e.message, "bad");
+    }).then(function () { busy = false; });
+  }
+
+  // 系统自带的项在服务端就已经被拒绝隐藏（isSystem），前端不用再拦一遍。
+  // 这份 CTX_KEEP 是早先写的死代码，服务端拦下之后它就没用了。
 
   function renderCtxMenu() {
     var box = document.getElementById("ctxmenu-body");
@@ -1179,6 +1264,7 @@
       loadCleanCandidates();
       renderInjections();
       renderCtxMenu();
+      renderStyle();
     });
   }
 
@@ -1197,6 +1283,7 @@
       loadCleanCandidates();
       renderInjections();
       renderCtxMenu();
+      renderStyle();
       toast(label + (enable ? " 已启用" : " 已禁用"), "ok");
     }).catch(function (e) {
       toast(e.message, "bad");
