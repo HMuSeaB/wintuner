@@ -24,6 +24,7 @@ import (
 	"github.com/HMuSeaB/wintuner/internal/inject"
 	"github.com/HMuSeaB/wintuner/internal/overlays"
 	"github.com/HMuSeaB/wintuner/internal/shell"
+	"github.com/HMuSeaB/wintuner/internal/tools"
 )
 
 //go:embed assets/index.html
@@ -98,6 +99,8 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/clean-candidates", s.guard(s.handleCleanCandidates))
 	mux.HandleFunc("/api/ctxmenu", s.guard(s.handleCtxMenuToggle))
 	mux.HandleFunc("/api/menu-style", s.guard(s.handleMenuStyle))
+	mux.HandleFunc("/api/tools", s.guard(s.handleTools))
+	mux.HandleFunc("/api/tools/run", s.guard(s.handleToolRun))
 	mux.HandleFunc("/api/restart-explorer", s.guard(s.handleRestartExplorer))
 	mux.HandleFunc("/api/kill", s.guard(s.handleKill))
 	mux.HandleFunc("/api/elevate", s.guard(s.handleElevate))
@@ -640,6 +643,65 @@ func (s *Server) handleReveal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true})
+}
+
+// runToolRequest 请求运行一个工具脚本。
+type runToolRequest struct {
+	// Path 是要执行的文件的绝对路径。
+	Path string `json:"path"`
+}
+
+// handleTools 列出 SystemTools 目录里的工具。
+//
+// 这个接口存在的意义：让界面成为所有系统工具的"总入口"，
+// 用户不用再记哪个脚本放在哪、是干什么的。
+func (s *Server) handleTools(w http.ResponseWriter, r *http.Request) {
+	res := tools.List("")
+	writeJSON(w, res)
+}
+
+// handleToolRun 运行一个工具脚本。
+//
+// 安全边界有两条，都在 shell.RunFile 里落实：
+//   - 路径必须落在 SystemTools 目录下（防止界面被诱导执行任意程序）
+//   - 只放行 bat/cmd/ps1/reg/exe
+//
+// 运行本身是异步的——脚本会自己开窗口，接口不等它跑完。
+func (s *Server) handleToolRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "只接受 POST")
+		return
+	}
+	var req runToolRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体无法解析")
+		return
+	}
+	if strings.TrimSpace(req.Path) == "" {
+		writeErr(w, http.StatusBadRequest, "缺少路径")
+		return
+	}
+
+	// 只允许跑归集目录里的东西。工具目录本身是唯一的信任根。
+	roots := []string{}
+	if root := tools.DefaultRoot(); root != "" {
+		roots = append(roots, root)
+	}
+	if len(roots) == 0 {
+		writeErr(w, http.StatusInternalServerError, "无法确定工具目录，已拒绝执行")
+		return
+	}
+
+	if err := shell.RunFile(req.Path, roots); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok":   true,
+		"path": req.Path,
+		// 提醒用户脚本是在新窗口里跑的，不是这个界面里。
+		"note": "已交给系统执行，请留意新打开的窗口。",
+	})
 }
 
 // handleKill 结束一组同名进程。

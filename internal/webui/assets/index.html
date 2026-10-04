@@ -215,6 +215,7 @@
     <button class="tab" data-tab="overlay">图标角标</button>
     <button class="tab" data-tab="inject">进程注入</button>
     <button class="tab" data-tab="ctxmenu">右键菜单</button>
+    <button class="tab" data-tab="toolbox">工具箱</button>
     <button class="tab" data-tab="diag">诊断</button>
   </div>
 
@@ -283,6 +284,27 @@
         不存在「重建注册表丢数据」的风险。
       </p>
       <div id="ctxmenu-body"></div>
+    </section>
+  </div>
+
+  <!-- 工具箱 -->
+  <div class="pane" id="pane-toolbox" hidden>
+    <section>
+      <h2>工具箱</h2>
+      <p class="hint" style="margin:0 0 12px">
+        这里汇总了归集在 <span id="tools-root" class="mono"></span> 下的诊断与开关脚本。
+        <b>点「运行」等同于双击那个文件</b>——脚本会在新窗口里跑，不是在这个界面里。
+      </p>
+      <div class="row" style="margin-bottom:12px">
+        <button id="btn-reload-tools">重新扫描</button>
+        <button id="btn-open-tools">打开工具目录</button>
+        <span class="hint" style="margin:0" id="tools-count"></span>
+      </div>
+      <div id="tools-body"></div>
+      <p class="hint" style="margin-top:14px">
+        工具的说明取自目录里的 <b>索引.md</b>，改那个文件这里就会跟着变。
+        想加新工具：把脚本丢进该目录并在索引里登记一条，回来点「重新扫描」即可。
+      </p>
     </section>
   </div>
 
@@ -1447,6 +1469,129 @@
     api("/api/repeated").then(renderRepeated).catch(function () {});
   }
 
+  // ---------- 工具箱 ----------
+
+  var KIND_LABEL = {
+    bat: "批处理", exe: "程序", ps1: "PowerShell",
+    reg: "注册表", doc: "文档"
+  };
+
+  // runTool 执行一个工具脚本。
+  //
+  // 点之前先确认——注册表类会直接改系统，批处理类可能弹 UAC，
+  // 这些不是"预览一下"的操作，值得多一次点击。
+  function runTool(item) {
+    var tip = "要运行这个工具吗？\n\n" + item.name + "\n" + item.path + "\n\n" +
+              "它会在新窗口里执行，等同于双击该文件。";
+    if (item.warning) { tip += "\n\n注意：" + item.warning; }
+    if (!window.confirm(tip)) return;
+
+    api("/api/tools/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: item.path })
+    }).then(function (res) {
+      toast((res && res.note) || "已执行", "ok");
+    }).catch(function (e) {
+      toast(e.message, "bad");
+    });
+  }
+
+  function renderTools(data) {
+    var box = document.getElementById("tools-body");
+    clear(box);
+
+    document.getElementById("tools-root").textContent = data.root || "(未知)";
+
+    var items = data.items || [];
+    document.getElementById("tools-count").textContent =
+      items.length ? "共 " + items.length + " 个" : "";
+
+    (data.warnings || []).forEach(function (w) {
+      box.appendChild(el("div", { class: "note warn", text: w }));
+    });
+
+    if (!items.length) {
+      if (!(data.warnings || []).length) {
+        box.appendChild(el("div", { class: "note", text: "目录里没有发现可用的工具。" }));
+      }
+      return;
+    }
+
+    var rows = items.map(function (it) {
+      var nameCell = el("td", { class: "name" }, [
+        document.createTextNode(it.name),
+        el("span", { class: "sub", text: it.file })
+      ]);
+
+      // 配套脚本（与 .bat 同名的 .ps1）标出来：真正该双击的是那个 .bat，
+      // 但脚本本身仍然列着——想改它的人能找到。
+      if (it.companion) {
+        nameCell.appendChild(el("span", { class: "pill off", text: "配套脚本", style: "margin-left:6px" }));
+      }
+
+      var kindCell = el("td", {}, [
+        el("span", { class: "pill info", text: KIND_LABEL[it.kind] || it.kind })
+      ]);
+
+      var descCell = el("td", {}, [document.createTextNode(it.summary || "（索引里未登记说明）")]);
+      if (it.warning) {
+        descCell.appendChild(el("span", { class: "sub", text: "⚠ " + it.warning }));
+      }
+      if (it.companion) {
+        descCell.appendChild(el("span", { class: "sub", text: "上面那个「运行」按钮对应的就是它" }));
+      }
+
+      // 只有一个按钮是有意的：能跑的就跑（跑之前会确认），
+      // 不能跑的（.md/.txt）就打开看一眼。
+      var ops = el("td", { class: "ops" });
+      if (it.runnable) {
+        ops.appendChild(el("button", {
+          class: "primary",
+          text: "运行",
+          onclick: function () { runTool(it); }
+        }));
+      } else {
+        ops.appendChild(el("button", {
+          text: "打开",
+          onclick: function () {
+            reveal({ path: it.path, kind: "file" });
+          }
+        }));
+      }
+      ops.appendChild(el("button", {
+        text: "位置",
+        onclick: function () { reveal({ path: it.path, kind: "file" }); }
+      }));
+
+      return el("tr", {}, [nameCell, kindCell, descCell, ops]);
+    });
+
+    box.appendChild(el("table", {}, [
+      el("thead", {}, [
+        el("tr", {}, [
+          el("th", { text: "工具" }),
+          el("th", { text: "类型" }),
+          el("th", { text: "说明" }),
+          el("th", { text: "" })
+        ])
+      ]),
+      el("tbody", {}, rows)
+    ]));
+  }
+
+  function loadTools() {
+    var box = document.getElementById("tools-body");
+    clear(box);
+    box.appendChild(el("div", { class: "hint" }, [
+      el("span", { class: "spinner" }), "正在扫描工具目录…"
+    ]));
+    return api("/api/tools").then(renderTools).catch(function (e) {
+      clear(box);
+      box.appendChild(el("div", { class: "note bad", text: e.message }));
+    });
+  }
+
   // ---------- 标签页 ----------
 
   Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (t) {
@@ -1455,7 +1600,17 @@
       t.classList.add("active");
       Array.prototype.forEach.call(document.querySelectorAll(".pane"), function (p) { p.hidden = true; });
       document.getElementById("pane-" + t.getAttribute("data-tab")).hidden = false;
+      // 工具目录内容可能被外部改过（新增了脚本、改了索引），
+      // 每次切进来重新扫一遍，免得显示的是上次的陈旧清单。
+      if (t.getAttribute("data-tab") === "toolbox") { loadTools(); }
     });
+  });
+
+  document.getElementById("btn-reload-tools").addEventListener("click", loadTools);
+  document.getElementById("btn-open-tools").addEventListener("click", function () {
+    var root = document.getElementById("tools-root").textContent || "";
+    if (!root || root === "(未知)") { toast("工具目录未知", "bad"); return; }
+    reveal({ path: root, kind: "dir" });
   });
 
   document.getElementById("btn-reload-startup").addEventListener("click", function () {

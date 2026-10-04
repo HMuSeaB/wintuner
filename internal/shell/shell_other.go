@@ -26,6 +26,18 @@ func revealInExplorer(path string) error {
 	return openDir(dir)
 }
 
+// runFile 在非 Windows 上用默认程序执行。
+//
+// .reg 这类 Windows 专有类型在别的平台上本来也不存在，
+// 这里不做特判——上层已经按扩展名挡过一轮了。
+func runFile(path string) error {
+	exe := "xdg-open"
+	if runtime.GOOS == "darwin" {
+		exe = "open"
+	}
+	return run(exe, path)
+}
+
 func run(name string, args ...string) error {
 	cmd := exec.Command(name, args...)
 	if err := cmd.Start(); err != nil {

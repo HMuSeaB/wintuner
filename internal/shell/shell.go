@@ -46,3 +46,81 @@ func RevealFile(path string) error {
 	}
 	return revealInExplorer(path)
 }
+
+// RunFile 用系统默认方式执行一个文件。
+//
+// 主要给 .bat / .cmd / .reg / .ps1 这类工具脚本用：走 ShellExecute，
+// 行为等同于在资源管理器里双击。与 OpenDir 分开是因为语义不同——
+// 那个是"去看看"，这个是"去执行"。
+//
+// 会做两层防护：
+//   - 路径必须在允许的根目录下（allowedRoots 非空时生效），避免界面被
+//     诱导去执行任意路径；
+//   - 只放行可执行的脚本 / 注册表类型，其它一律拒绝。
+func RunFile(path string, allowedRoots []string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return fmt.Errorf("路径为空")
+	}
+	abs, err := filepath.Abs(filepath.Clean(path))
+	if err != nil {
+		return fmt.Errorf("路径无法解析：%s", path)
+	}
+
+	if _, err := os.Stat(abs); err != nil {
+		return fmt.Errorf("文件不存在或无法访问：%s", abs)
+	}
+
+	if !IsRunnableExt(abs) {
+		return fmt.Errorf("不支持执行该类型的文件：%s", filepath.Base(abs))
+	}
+
+	if len(allowedRoots) > 0 && !withinAnyRoot(abs, allowedRoots) {
+		return fmt.Errorf("该路径不在受信任的目录下，已拒绝执行")
+	}
+
+	return runFile(abs)
+}
+
+// runnableExts 是可执行 / 可导入的工具脚本类型。
+//
+// 只列这些是有意的：调用方能传任意路径时，白名单比黑名单安全得多。
+var runnableExts = []string{".bat", ".cmd", ".ps1", ".reg", ".exe"}
+
+// IsRunnableExt 判断扩展名是否在允许执行的清单里。
+func IsRunnableExt(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	for _, e := range runnableExts {
+		if ext == e {
+			return true
+		}
+	}
+	return false
+}
+
+// withinAnyRoot 判断一个绝对路径是否落在给定的任一目录下。
+//
+// 比较前统一转小写：Windows 路径大小写不敏感，不转的话
+// "C:\Tools" 会匹配不上 "c:\tools\...".
+func withinAnyRoot(abs string, roots []string) bool {
+	low := strings.ToLower(abs)
+	for _, r := range roots {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		rootAbs, err := filepath.Abs(filepath.Clean(r))
+		if err != nil {
+			continue
+		}
+		rootLow := strings.ToLower(rootAbs)
+		// 加分隔符，避免 C:\Tool 误匹配 C:\Toolbox
+		if !strings.HasSuffix(rootLow, string(filepath.Separator)) {
+			rootLow += string(filepath.Separator)
+		}
+		if strings.HasPrefix(low, rootLow) {
+			return true
+		}
+	}
+	return false
+}
