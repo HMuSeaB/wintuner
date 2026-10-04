@@ -113,8 +113,12 @@ type curlResult struct {
 	Seconds float64 // 耗时（从 -w 拿，比墙钟准）
 	Body    string  // 响应正文
 	Err     string  // 失败原因（已翻译成人话）
+	// Stderr 是 curl 的原始输出，留作归因判断用。
+	// 例：同样退出码 35，CRYPT_E_REVOCATION_OFFLINE 和
+	// failed to receive handshake 是两种完全不同的故障。
+	Stderr string
 	// NoRevoke 记录这次调用是否带了 --ssl-no-revoke。
-	// 归因时要看它：带了还报 CRYPT_E，就不能简单说"吊销检查问题"。
+	// 归因时要看它：带了还失败，就不能归因于吊销检查。
 	NoRevoke bool
 }
 
@@ -222,15 +226,15 @@ func runCurl(ctx context.Context, url string, opts curlOpts) curlResult {
 		if deadline || strings.Contains(stderr, "signal: killed") ||
 			strings.Contains(stderr, "context canceled") {
 			res.Err = "超时（" + fmt.Sprintf("%.0f", opts.timeout.Seconds()) + " 秒无响应）"
+		} else if t := readableErr(err, stderr); t != "" && !strings.HasPrefix(t, "curl 退出码") {
+			// 优先用按证据翻译出来的说法 —— 它比 curl 那句半截话准确
+			res.Err = t
 		} else {
-			// 先试从 stderr 里挑 curl 自己的说明，挑不到再翻译退出码
+			// 翻译不出具体原因时，退回 curl 自己的原文
 			res.Err = pickErrLine(stderr)
-			if res.Err == "无输出" || strings.HasPrefix(res.Err, "exit status") {
-				if t := readableErr(err, stderr); t != "" {
-					res.Err = t
-				}
-			}
 		}
+		// 原文留着，供归因判断（如"是否真是吊销问题"）用
+		res.Stderr = stderr
 	}
 	return res
 }
@@ -245,10 +249,42 @@ type curlOpts struct {
 
 // curlExitText 把 curl 的退出码翻译成人话。
 //
-// curl 自己的 stderr 在很多情况下只有一句 "curl: (35) ..."，
-// 而 exec 层只给 "exit status 35"。直接把数字丢给界面等于没说——
-// 用户看到 35 不会知道那是"SSL 握手失败"。
-func curlExitText(code int) string {
+// ★ 退出码 35 是个陷阱：它同时覆盖两种完全不同的故障，光看码分不出来。
+//
+//	CRYPT_E_REVOCATION_OFFLINE  → 本机证书吊销检查失败（加 --ssl-no-revoke 可解）
+//	failed to receive handshake → 隧道通了但对端没回 TLS 握手（节点/代理的问题）
+//
+// 所以这里必须结合 stderr 原文判断，不能只看码。stderr 为空时才退回按码翻译。
+func curlExitText(code int, stderr string) string {
+	low := strings.ToLower(stderr)
+
+	// 先按 stderr 里的具体证据判，这比退出码精确得多
+	switch {
+	case strings.Contains(stderr, "CRYPT_E_REVOCATION_OFFLINE"):
+		return "证书吊销检查失败（加 --ssl-no-revoke 可绕过）"
+	case strings.Contains(low, "failed to receive handshake"):
+		return "TLS 握手无响应 —— 隧道通了但对端没回握手，通常是节点/代理转发有问题"
+	case strings.Contains(low, "certificate has expired"):
+		return "服务端证书已过期"
+	case strings.Contains(low, "self signed certificate"),
+		strings.Contains(low, "unable to get local issuer"):
+		return "证书链不被信任"
+	case strings.Contains(low, "empty reply from server"):
+		return "服务器返回空响应（连接被对端中断）"
+	case strings.Contains(low, "connection reset"):
+		return "连接被重置"
+	case strings.Contains(low, "could not resolve host"),
+		strings.Contains(low, "name or service not known"):
+		return "无法解析主机名（DNS 失败）"
+	case strings.Contains(low, "failed to connect"),
+		strings.Contains(low, "connection refused"):
+		return "连不上目标（连接被拒）"
+	case strings.Contains(low, "operation timed out"),
+		strings.Contains(low, "timeout was reached"):
+		return "超时"
+	}
+
+	// stderr 没给出线索时，只能按退出码说个大概
 	switch code {
 	case 6:
 		return "无法解析主机名（DNS 失败）"
@@ -257,7 +293,9 @@ func curlExitText(code int) string {
 	case 28:
 		return "超时"
 	case 35:
-		return "SSL/TLS 握手失败（本机常见的 CRYPT_E_REVOCATION_OFFLINE 就归在这一类）"
+		// 走到这里说明 stderr 里没有可辨识的证据。
+		// 不要再断言"就是吊销问题"——那正是把两种故障混为一谈的老毛病。
+		return "SSL/TLS 握手失败（原因未明，可试 --ssl-no-revoke 排除吊销检查）"
 	case 51, 58, 59, 60:
 		return "证书校验失败"
 	case 52:
@@ -270,21 +308,17 @@ func curlExitText(code int) string {
 
 // readableErr 把 exec 的错误翻成人话。
 //
-// exec 给的是 "exit status 35" 这种，curl 给的是 "curl: (35) xxx"。
-// 两种都处理，优先用 curl 自己那句（信息更全）。
+// exec 给的是 "exit status 35" 这种。curl 自己那句（curl: (35) xxx）
+// 信息更全，但往往被截断；所以这里优先用 stderr 里的具体证据来判。
 func readableErr(err error, stderr string) string {
 	if err == nil {
 		return ""
 	}
-	// curl 自己的说明最详细
-	for _, line := range strings.Split(stderr, "\n") {
-		l := strings.TrimSpace(line)
-		if strings.HasPrefix(l, "curl:") {
-			return l
-		}
-	}
 	if ee, ok := err.(*exec.ExitError); ok {
-		return curlExitText(ee.ExitCode())
+		return curlExitText(ee.ExitCode(), stderr)
+	}
+	if s := curlExitText(0, stderr); !strings.HasPrefix(s, "curl 退出码") {
+		return s
 	}
 	return err.Error()
 }
@@ -407,6 +441,9 @@ func checkSchannel(ctx context.Context, timeout time.Duration) Check {
 	wg.Wait()
 
 	revokeSuspect := false
+	// revokeConfirmed 是"有直接证据"的那种——stderr 里明确报了 CRYPT_E。
+	// 只有它才配得上界面上那句"确认是吊销检查问题"。
+	revokeConfirmed := false
 	firstErr := ""
 	for i, t := range schannelTargets {
 		a, b := results[i].a, results[i].b
@@ -418,24 +455,35 @@ func checkSchannel(ctx context.Context, timeout time.Duration) Check {
 		case a.OK():
 			row.Level = LevelOK
 		case b.OK():
-			// 默认失败、跳过成功 = 就是吊销问题
+			// 默认失败、跳过成功 → 高度怀疑是吊销问题。
+			// 但再看一眼 stderr：有 CRYPT_E 证据才算"确认"，
+			// 否则只能说"表现符合"，可能是抖动。
 			row.Level = LevelFail
 			revokeSuspect = true
+			if isRevokeFailure(a) {
+				revokeConfirmed = true
+			}
+			row.Note = "默认不通、跳过吊销可通"
 			if firstErr == "" {
 				firstErr = a.Err
 			}
 		default:
 			row.Level = LevelWarn
-			row.Note = "两者都不通（可能是代理或目标本身的问题）"
+			if isHandshakeStall(a) && isHandshakeStall(b) {
+				row.Note = "两者都卡在 TLS 握手（节点转发问题，与证书无关）"
+			} else {
+				row.Note = "两者都不通（可能是代理或目标本身的问题）"
+			}
 		}
 		c.Rows = append(c.Rows, row)
 	}
 
 	switch {
-	case revokeSuspect:
+	case revokeConfirmed:
 		c.Level = LevelFail
 		c.Headline = "确认是证书吊销检查问题"
-		c.Detail = "「默认」拿不到响应，加 --ssl-no-revoke 就能通。"
+		c.Detail = "「默认」拿不到响应，加 --ssl-no-revoke 就能通，" +
+			"且 curl 明确报了 CRYPT_E_REVOCATION_OFFLINE。"
 		if firstErr != "" {
 			c.Detail += "\ncurl 报告：" + firstErr
 		}
@@ -443,6 +491,14 @@ func checkSchannel(ctx context.Context, timeout time.Duration) Check {
 			"影响范围：只有 curl.exe。git 不受影响（你的 .gitconfig 里已有 " +
 			"schannelCheckRevoke = false），PowerShell 的 Invoke-WebRequest 也不受影响。\n" +
 			"临时对策：curl 加 --ssl-no-revoke。"
+	case revokeSuspect:
+		c.Level = LevelWarn
+		c.Headline = "疑似吊销检查问题（但未见直接证据）"
+		c.Detail = "同一目标「默认」不通、「跳过吊销」通过 —— 符合吊销检查失败的表现，" +
+			"但 curl 没报出 CRYPT_E，也可能是网络抖动。建议再测一次确认。"
+		if firstErr != "" {
+			c.Detail += "\n默认那次报告：" + firstErr
+		}
 	default:
 		// 全都通过，或全都不通
 		allOK := true
@@ -710,26 +766,66 @@ func checkSites(ctx context.Context, proxy string, timeout time.Duration) Check 
 	return c
 }
 
+// isRevokeFailure 判断这次失败是否由证书吊销检查引起。
+//
+// 判据是 stderr 里的 CRYPT_E_REVOCATION_OFFLINE —— 这是唯一的直接证据。
+// 不能只看退出码：35 同时覆盖"吊销检查失败"和"对端没回 TLS 握手"
+// 两种完全不同的故障（实测确认）。
+func isRevokeFailure(r curlResult) bool {
+	return strings.Contains(r.Stderr, "CRYPT_E_REVOCATION_OFFLINE")
+}
+
+// isHandshakeStall 判断是否是"隧道通了但对端没回握手"。
+//
+// 这跟吊销检查无关，是节点/代理转发层面的问题：
+// 实测 stderr 里是 "failed to receive handshake"，而 CONNECT 隧道是 200。
+func isHandshakeStall(r curlResult) bool {
+	return strings.Contains(strings.ToLower(r.Stderr), "failed to receive handshake")
+}
+
 // summarizErrShort 给表格里的备注列用，控制在很短。
 //
-// 关于 CRYPT_E 的措辞：只有在「这次没加 --ssl-no-revoke」时才归因于吊销检查。
-// 带了那个参数还失败，说明问题在别处（代理断了、节点挂了），
-// 这时候再说"吊销检查问题"会误导——用户会以为加个参数就能解决。
+// ★ 归因要按证据来，别按退出码猜：
+//   - stderr 含 CRYPT_E_REVOCATION_OFFLINE → 才是吊销检查问题
+//   - 但若这次已加 --ssl-no-revoke 还出这个 → 说明加参数没生效，另说
+//   - failed to receive handshake → 节点问题，跟证书无关
+//
+// 早先的版本把所有"含 CRYPT_E 字样"的错都归成吊销问题，
+// 于是站点连通性（已加 --ssl-no-revoke）的失败被误报成"吊销检查失败"，
+// 会让人以为加个参数就能解决 —— 错的引导比不说更糟。
 func summarizErrShort(r curlResult) string {
+	if isHandshakeStall(r) {
+		return "TLS 握手无响应（节点转发问题，与证书无关）"
+	}
+	if isRevokeFailure(r) {
+		if r.NoRevoke {
+			return "吊销检查仍然失败（已加 --ssl-no-revoke，可能参数未生效）"
+		}
+		return "证书吊销检查失败（CRYPT_E）"
+	}
 	e := r.Err
 	if e == "" {
 		return "无响应"
 	}
-	if strings.Contains(e, "CRYPT_E") {
-		if r.NoRevoke {
-			return "连接失败（已绕过吊销检查，问题在别处）"
-		}
-		return "证书吊销检查失败（CRYPT_E）"
+	// 已经加了 --ssl-no-revoke 却仍失败时，"可试 --ssl-no-revoke" 这句
+	// 读起来自相矛盾；换成中性说法。
+	if r.NoRevoke {
+		e = strings.Replace(e, "（原因未明，可试 --ssl-no-revoke 排除吊销检查）",
+			"（已绕过吊销检查，仍未通）", 1)
 	}
-	if len(e) > 40 {
-		return e[:37] + "..."
+	return truncateRunes(e, 40)
+}
+
+// truncateRunes 按「字符」而不是「字节」截断。
+//
+// 直接切字节会把中文和 emoji 劈成半个 UTF-8 序列，
+// 显示出来就是乱码方块（实测踩过：'原因未明' 结尾变成 '未��'）。
+func truncateRunes(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
 	}
-	return e
+	return string(runes[:max-3]) + "..."
 }
 
 // checkDirect 不走代理做对照。
