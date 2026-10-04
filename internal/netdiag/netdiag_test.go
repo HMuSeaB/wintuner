@@ -428,6 +428,24 @@ func fakeExitArgs() []string {
 	return []string{"-c", "exit 3"}
 }
 
+// TestSummarizeNodeIssueFirst 验证"节点问题"排在总评最前。
+//
+// 理由：它最需要用户采取行动（换节点），而其他失败多是环境固有的。
+func TestSummarizeNodeIssueFirst(t *testing.T) {
+	checks := []Check{
+		{Key: "schannel", Title: "吊销检查", Level: LevelFail},
+		{Key: "verdict", Title: "问题定位", Level: LevelFail,
+			Headline: "节点对 GitHub 有问题：走代理不通，直连反而通"},
+	}
+	got := summarize(checks)
+	if !strings.Contains(got, "节点") {
+		t.Errorf("节点问题应当排在总评最前，实际 %q", got)
+	}
+	if strings.Contains(got, "吊销") {
+		t.Errorf("有节点问题时不该优先报别的，实际 %q", got)
+	}
+}
+
 func TestMin(t *testing.T) {
 	if min(3*time.Second, 5*time.Second) != 3*time.Second {
 		t.Error("min 应返回较小的那个")

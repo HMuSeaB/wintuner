@@ -828,6 +828,117 @@ func truncateRunes(s string, max int) string {
 	return string(runes[:max-3]) + "..."
 }
 
+// verdictTargets 是交叉判定用的目标。
+//
+// 选 GitHub 和 Google 这两个：它们在正常情况下行为相反 ——
+// GitHub 直连基本不通（国内）、Google 直连也不通但走代理应该通。
+// 一旦出现"代理不通、直连却通"，就明确指向节点问题。
+var verdictTargets = []struct{ name, url string }{
+	{"GitHub", "https://api.github.com"},
+	{"Google", "https://www.google.com"},
+}
+
+// checkVerdict 交叉比对「走代理」与「直连」，判断问题出在哪一层。
+//
+// 为什么需要这一项：单看某一项失败说明不了问题出在哪 ——
+// 可能是本机证书、可能是代理软件、可能是节点、也可能是目标本身。
+// 但把两组结果交叉起来看，指向就很明确了：
+//
+//	代理通 + 直连不通   → 正常（本就该走代理）
+//	代理不通 + 直连通   → ★ 节点对该目标有问题（反常，最值得注意）
+//	两边都不通          → 目标本身不可达，或本机网络断了
+//	两边都通            → 该目标无需代理
+//
+// 实测案例（2026-10-04）：GitHub 代理不通(握手失败) + 直连通，
+// Google 代理通 + 直连不通 —— 一眼看出是节点对 GitHub 的转发有问题。
+func checkVerdict(ctx context.Context, proxy string, timeout time.Duration) Check {
+	start := time.Now()
+	c := Check{
+		Key:     "verdict",
+		Title:   "问题定位（代理 vs 直连交叉比对）",
+		Columns: []string{"目标", "走代理", "直连", "指向"},
+	}
+
+	type quad struct{ viaProxy, direct curlResult }
+	quads := make([]quad, len(verdictTargets))
+	var wg sync.WaitGroup
+	for i, t := range verdictTargets {
+		wg.Add(1)
+		go func(i int, url string) {
+			defer wg.Done()
+			var inner sync.WaitGroup
+			inner.Add(2)
+			go func() {
+				defer inner.Done()
+				quads[i].viaProxy = runCurl(ctx, url, curlOpts{
+					proxy: proxy, noRevoke: true, timeout: timeout,
+				})
+			}()
+			go func() {
+				defer inner.Done()
+				quads[i].direct = runCurl(ctx, url, curlOpts{
+					noRevoke: true, timeout: timeout,
+				})
+			}()
+			inner.Wait()
+		}(i, t.url)
+	}
+	wg.Wait()
+
+	var nodeSuspects, unreachable []string
+	for i, t := range verdictTargets {
+		q := quads[i]
+		pOK, dOK := q.viaProxy.OK() || q.viaProxy.Reachable(),
+			q.direct.OK() || q.direct.Reachable()
+
+		var point string
+		row := Row{Cells: []string{t.name, codeText(q.viaProxy),
+			codeText(q.direct), ""}}
+
+		switch {
+		case pOK && !dOK:
+			point = "正常（该目标走代理）"
+			row.Level = LevelOK
+		case !pOK && dOK:
+			point = "★ 节点对该目标有问题"
+			row.Level = LevelFail
+			nodeSuspects = append(nodeSuspects, t.name)
+			if q.viaProxy.Err != "" {
+				row.Note = "代理侧失败原因：" + summarizErrShort(q.viaProxy)
+			}
+		case !pOK && !dOK:
+			point = "两边都不通"
+			row.Level = LevelWarn
+			unreachable = append(unreachable, t.name)
+		default:
+			point = "无需代理"
+			row.Level = LevelInfo
+		}
+		row.Cells[3] = point
+		c.Rows = append(c.Rows, row)
+	}
+
+	switch {
+	case len(nodeSuspects) > 0:
+		c.Level = LevelFail
+		c.Headline = fmt.Sprintf("节点对 %s 有问题：走代理不通，直连反而通",
+			strings.Join(nodeSuspects, "、"))
+		c.Detail = "这是反常现象 —— 说明问题在节点/代理的转发，不在你本机，也不在证书。\n" +
+			"换一个节点试试；若是某个特定站点长期如此，多半是那个节点的落地对它不友好。"
+	case len(unreachable) > 0:
+		c.Level = LevelWarn
+		c.Headline = fmt.Sprintf("有 %d 个目标两边都不通",
+			len(unreachable))
+		c.Detail = "这些目标在当前网络下本就不可达，不代表配置有问题。"
+	default:
+		c.Level = LevelOK
+		c.Headline = "分流正常：该走代理的都走代理了"
+		c.Detail = "没有出现「代理不通但直连能通」这种反常情况。"
+	}
+	c.Elapsed = time.Since(start).Seconds()
+	return c
+}
+
 // checkDirect 不走代理做对照。
 //
 // 两个目标 × 两种模式 = 4 次调用，全部并发。
@@ -975,6 +1086,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		tasks = append(tasks, func() Check { return checkSchannel(ctx, timeout) })
 	}
 	tasks = append(tasks, func() Check { return checkDirect(ctx, timeout) })
+	tasks = append(tasks, func() Check { return checkVerdict(ctx, proxy, timeout) })
 
 	results := make([]Check, len(tasks))
 	var wg sync.WaitGroup
@@ -987,8 +1099,8 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 	wg.Wait()
 
-	// 固定顺序：吊销对比放最前（它是本机最容易出问题的一项）
-	order := []string{"schannel", "egress", "ncr", "sites", "direct"}
+	// 固定顺序：吊销对比放最前（本机最容易出问题），定位结论放最后（它是综合判断）
+	order := []string{"schannel", "egress", "ncr", "sites", "direct", "verdict"}
 	byKey := map[string]Check{}
 	for _, c := range results {
 		byKey[c.Key] = c
@@ -1005,9 +1117,17 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 }
 
 // summarize 把各项结果汇成一句话。
+//
+// 优先级：节点问题 > 其他失败 > 警告 > 全通过。
+// 「节点问题」要排最前 —— 它最需要用户采取行动（换节点），
+// 而其他失败很多是环境固有的、不必处理。
 func summarize(checks []Check) string {
-	var fails, warns []string
+	var nodeIssue, fails, warns []string
 	for _, c := range checks {
+		if c.Key == "verdict" && c.Level == LevelFail {
+			nodeIssue = append(nodeIssue, c.Headline)
+			continue
+		}
 		switch c.Level {
 		case LevelFail:
 			fails = append(fails, c.Title)
@@ -1016,6 +1136,8 @@ func summarize(checks []Check) string {
 		}
 	}
 	switch {
+	case len(nodeIssue) > 0:
+		return nodeIssue[0]
 	case len(fails) > 0:
 		return fmt.Sprintf("有 %d 项失败：%s", len(fails), strings.Join(fails, "、"))
 	case len(warns) > 0:
