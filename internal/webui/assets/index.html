@@ -216,6 +216,7 @@
     <button class="tab" data-tab="inject">进程注入</button>
     <button class="tab" data-tab="ctxmenu">右键菜单</button>
     <button class="tab" data-tab="toolbox">工具箱</button>
+    <button class="tab" data-tab="netdiag">网络诊断</button>
     <button class="tab" data-tab="diag">诊断</button>
   </div>
 
@@ -305,6 +306,31 @@
         工具的说明取自目录里的 <b>索引.md</b>，改那个文件这里就会跟着变。
         想加新工具：把脚本丢进该目录并在索引里登记一条，回来点「重新扫描」即可。
       </p>
+    </section>
+  </div>
+
+  <!-- 网络诊断 -->
+  <div class="pane" id="pane-netdiag" hidden>
+    <section>
+      <h2>网络诊断</h2>
+      <p class="hint" style="margin:0 0 12px">
+        查清「网络到底怎么了」。各项<b>并发</b>跑，约十几秒出结果。
+        <br>
+        <b>重点看第一项</b>：本机 curl 走 Windows Schannel，默认强制检查证书吊销；
+        吊销服务器连不上时会直接拒绝建连、返回 000——看着像"网络不通"，其实是吊销检查失败。
+      </p>
+      <div class="row" style="margin-bottom:12px">
+        <button class="primary" id="btn-netdiag">开始诊断</button>
+        <button id="btn-netdiag-quick">快速（跳过吊销对比）</button>
+        <label class="chk" style="margin-left:6px">
+          <input type="checkbox" id="netdiag-keep-proxy">
+          指定代理端口
+        </label>
+        <input id="netdiag-proxy" placeholder="如 7890" style="width:90px;display:none">
+        <span class="hint" style="margin:0" id="netdiag-when"></span>
+      </div>
+      <div id="netdiag-summary"></div>
+      <div id="netdiag-body"></div>
     </section>
   </div>
 
@@ -1592,6 +1618,127 @@
     });
   }
 
+  // ---------- 网络诊断 ----------
+
+  var LEVEL_NOTE = { ok: "note ok", warn: "note warn", fail: "note bad", info: "note" };
+
+  // renderNetDiag 画出诊断结果。
+  //
+  // 每个检测项画成一节：标题 + 一句话结论 + 说明 + 明细表。
+  // 明细表的列名由后端给（Columns），不写死在前端——加检测项时不用改这里。
+  function renderNetDiag(rep) {
+    var box = document.getElementById("netdiag-body");
+    clear(box);
+
+    var sum = document.getElementById("netdiag-summary");
+    clear(sum);
+
+    // 顶部一行：代理 + 时间
+    var meta = [];
+    if (rep.proxy) { meta.push("代理 " + rep.proxy); }
+    if (rep.proxyCandidates && rep.proxyCandidates.length) {
+      meta.push("监听端口 " + rep.proxyCandidates.join("、"));
+    }
+    meta.push(rep.generatedAt);
+    sum.appendChild(el("div", { class: "note", text: meta.join("　·　") }));
+
+    (rep.warnings || []).forEach(function (w) {
+      sum.appendChild(el("div", { class: "note warn", text: w }));
+    });
+
+    sum.appendChild(el("div", { class: "note ok", text: rep.summary }));
+
+    (rep.checks || []).forEach(function (c) {
+      var sec = el("div", { class: "note " + (LEVEL_NOTE[c.level] || "note").replace("note ", "") }, [
+        el("b", { text: c.title }),
+        el("span", { style: "float:right;color:var(--faint)", text: c.elapsed.toFixed(1) + "s" }),
+        el("div", { style: "margin-top:6px", text: c.headline })
+      ]);
+
+      if (c.detail) {
+        // 说明里可能有换行（Go 那边用了 \n 拼接）
+        c.detail.split("\n").forEach(function (line) {
+          if (!line.trim()) return;
+          sec.appendChild(el("div", {
+            class: "hint", style: "margin:6px 0 0", text: line
+          }));
+        });
+      }
+
+      if (c.rows && c.rows.length) {
+        var rows = c.rows.map(function (r) {
+          var cells = (r.cells || []).map(function (v, i) {
+            var cls = i === 0 ? "name" : "";
+            var td = el("td", { class: cls }, [document.createTextNode(v)]);
+            // 备注挂在最后一列
+            if (r.note && i === (r.cells || []).length - 1) {
+              td.appendChild(el("span", { class: "sub", text: r.note }));
+            }
+            return td;
+          });
+          return el("tr", {}, cells);
+        });
+
+        var head = null;
+        if (c.columns && c.columns.length) {
+          head = el("thead", {}, [
+            el("tr", {}, c.columns.map(function (h) { return el("th", { text: h }); }))
+          ]);
+        }
+        sec.appendChild(el("table", { style: "margin-top:10px" }, [
+          head, el("tbody", {}, rows)
+        ]));
+      }
+
+      box.appendChild(sec);
+    });
+  }
+
+  // runNetDiag 触发一次诊断。
+  //
+  // 诊断要十几秒，期间把按钮禁掉并给一个明确的"正在跑"提示——
+  // 否则用户会以为界面卡了，连点好几次。
+  function runNetDiag(skipSchannel) {
+    var box = document.getElementById("netdiag-body");
+    var sum = document.getElementById("netdiag-summary");
+    clear(box); clear(sum);
+
+    var btn = document.getElementById("btn-netdiag");
+    var btnQ = document.getElementById("btn-netdiag-quick");
+    btn.disabled = true; btnQ.disabled = true;
+
+    var est = skipSchannel ? "约 8 秒" : "约 15 秒";
+    box.appendChild(el("div", { class: "hint" }, [
+      el("span", { class: "spinner" }), "正在诊断…（" + est + "）"
+    ]));
+
+    var body = { skipSchannel: !!skipSchannel };
+    var useProxy = document.getElementById("netdiag-keep-proxy").checked;
+    if (useProxy) {
+      var p = (document.getElementById("netdiag-proxy").value || "").trim();
+      if (p) {
+        body.proxy = /^\d+$/.test(p)
+          ? "http://127.0.0.1:" + p
+          : p;
+      }
+    }
+
+    api("/api/netdiag", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (rep) {
+      renderNetDiag(rep);
+      document.getElementById("netdiag-when").textContent = "已完成";
+    }).catch(function (e) {
+      clear(box);
+      box.appendChild(el("div", { class: "note bad", text: e.message }));
+      document.getElementById("netdiag-when").textContent = "失败";
+    }).then(function () {
+      btn.disabled = false; btnQ.disabled = false;
+    });
+  }
+
   // ---------- 标签页 ----------
 
   Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (t) {
@@ -1611,6 +1758,12 @@
     var root = document.getElementById("tools-root").textContent || "";
     if (!root || root === "(未知)") { toast("工具目录未知", "bad"); return; }
     reveal({ path: root, kind: "dir" });
+  });
+
+  document.getElementById("btn-netdiag").addEventListener("click", function () { runNetDiag(false); });
+  document.getElementById("btn-netdiag-quick").addEventListener("click", function () { runNetDiag(true); });
+  document.getElementById("netdiag-keep-proxy").addEventListener("change", function () {
+    document.getElementById("netdiag-proxy").style.display = this.checked ? "" : "none";
   });
 
   document.getElementById("btn-reload-startup").addEventListener("click", function () {

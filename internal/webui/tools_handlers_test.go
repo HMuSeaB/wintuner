@@ -113,6 +113,22 @@ func TestHandleToolRunOutsideRoot(t *testing.T) {
 	}
 }
 
+// TestHandleNetDiagRequiresToken 验证诊断接口也要令牌。
+//
+// 这里不真的跑诊断（那要十几秒，测试会拖得很慢）——
+// 完整链路靠 go run 实跑验证。
+func TestHandleNetDiagRequiresToken(t *testing.T) {
+	s := newTestServer(t)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/netdiag", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	s.guard(s.handleNetDiag)(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("无令牌应当被拒，实际 %d", rec.Code)
+	}
+}
+
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

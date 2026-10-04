@@ -5,6 +5,7 @@
 package webui
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"embed"
@@ -22,6 +23,7 @@ import (
 	"github.com/HMuSeaB/wintuner/internal/diag"
 	"github.com/HMuSeaB/wintuner/internal/elevate"
 	"github.com/HMuSeaB/wintuner/internal/inject"
+	"github.com/HMuSeaB/wintuner/internal/netdiag"
 	"github.com/HMuSeaB/wintuner/internal/overlays"
 	"github.com/HMuSeaB/wintuner/internal/shell"
 	"github.com/HMuSeaB/wintuner/internal/tools"
@@ -101,6 +103,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/menu-style", s.guard(s.handleMenuStyle))
 	mux.HandleFunc("/api/tools", s.guard(s.handleTools))
 	mux.HandleFunc("/api/tools/run", s.guard(s.handleToolRun))
+	mux.HandleFunc("/api/netdiag", s.guard(s.handleNetDiag))
 	mux.HandleFunc("/api/restart-explorer", s.guard(s.handleRestartExplorer))
 	mux.HandleFunc("/api/kill", s.guard(s.handleKill))
 	mux.HandleFunc("/api/elevate", s.guard(s.handleElevate))
@@ -643,6 +646,41 @@ func (s *Server) handleReveal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true})
+}
+
+// netdiagRequest 控制网络诊断的范围。
+type netdiagRequest struct {
+	// Proxy 指定代理地址，留空则自动探测。
+	Proxy string `json:"proxy"`
+	// SkipSchannel 跳过吊销对比（那项最慢）。
+	SkipSchannel bool `json:"skipSchannel"`
+}
+
+// handleNetDiag 跑一次网络诊断。
+//
+// 单次诊断要十几秒，这里给一个硬上限：网络很差时各项会各自超时，
+// 累加起来可能很久，没有上限浏览器会一直转圈。
+func (s *Server) handleNetDiag(w http.ResponseWriter, r *http.Request) {
+	opts := netdiag.Options{}
+	if r.Method == http.MethodPost {
+		var req netdiagRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&req); err == nil {
+			opts.Proxy = strings.TrimSpace(req.Proxy)
+			opts.SkipSchannel = req.SkipSchannel
+		}
+	}
+
+	// 总预算比单项超时宽，但仍有顶：最坏情况也要在合理时间内回话
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+
+	rep, err := netdiag.Run(ctx, opts)
+	if err != nil {
+		// 超时也要给回话，不能让界面干等
+		writeErr(w, http.StatusGatewayTimeout, "诊断超时或失败："+err.Error())
+		return
+	}
+	writeJSON(w, rep)
 }
 
 // runToolRequest 请求运行一个工具脚本。
