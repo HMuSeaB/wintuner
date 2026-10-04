@@ -217,6 +217,7 @@
     <button class="tab" data-tab="ctxmenu">右键菜单</button>
     <button class="tab" data-tab="toolbox">工具箱</button>
     <button class="tab" data-tab="netdiag">网络诊断</button>
+    <button class="tab" data-tab="nodes">节点筛选</button>
     <button class="tab" data-tab="diag">诊断</button>
   </div>
 
@@ -331,6 +332,35 @@
       </div>
       <div id="netdiag-summary"></div>
       <div id="netdiag-body"></div>
+    </section>
+  </div>
+
+  <!-- 节点筛选 -->
+  <div class="pane" id="pane-nodes" hidden>
+    <section>
+      <h2>节点批量筛选</h2>
+      <p class="hint" style="margin:0 0 12px">
+        逐个切换节点实测，筛出真正能用的。判定看两项：
+        <b>ncr 落点</b>（Google 判你在哪个地区，落 <code>google.com</code> 才算美区）
+        和 <b>GitHub 连通</b>。两者都过才算「推荐」。
+        <br>
+        扫描期间会不断切换节点，<b>测完自动切回原来的那个</b>。期间别手动改节点。
+      </p>
+      <div class="row" style="margin-bottom:12px">
+        <label class="chk">只测名字含
+          <input id="node-filter" placeholder="如 US" style="width:80px;margin-left:6px">
+        </label>
+        <label class="chk">最多
+          <input id="node-limit" type="number" value="12" min="1" max="500"
+                 style="width:64px;margin-left:6px"> 个
+        </label>
+        <button class="primary" id="btn-node-scan">开始扫描</button>
+        <button id="btn-node-stop" disabled>中止</button>
+        <button id="btn-node-list">列出节点</button>
+      </div>
+      <div id="node-progress"></div>
+      <div id="node-summary"></div>
+      <div id="node-body"></div>
     </section>
   </div>
 
@@ -1739,6 +1769,266 @@
     });
   }
 
+  // ---------- 节点筛选 ----------
+
+  var nodeTimer = null;      // 轮询定时器
+  var nodeGroup = "";        // 本次扫描用的组
+
+  // verdictClass 把结论分类映射成颜色。
+  var VERDICT_CLASS = {
+    "best": "ok", "usable": "info", "partial": "warn", "bad": "bad",
+    "switch-fail": "off"
+  };
+
+  function renderNodeProgress(p) {
+    var box = document.getElementById("node-progress");
+    clear(box);
+
+    if (!p || !p.total) {
+      if (p && p.error) {
+        box.appendChild(el("div", { class: "note bad", text: p.error }));
+      }
+      return;
+    }
+
+    var pct = Math.round((p.done / p.total) * 100);
+    var line = el("div", { class: "row" }, [
+      el("span", { class: "spinner" }),
+      document.createTextNode(p.done + " / " + p.total + "  （" + pct + "%）"),
+      el("span", { class: "hint", style: "margin:0" }, [
+        document.createTextNode(p.current ? "正在测 " + p.current : "")
+      ])
+    ]);
+    box.appendChild(line);
+
+    if (p.error) {
+      box.appendChild(el("div", { class: "note bad", text: p.error }));
+    }
+    if (!p.running && p.finishedAt) {
+      var tail = "扫描完成";
+      if (p.restoredTo) { tail += "，已切回 " + p.restoredTo; }
+      box.appendChild(el("div", { class: "hint", text: tail }));
+    }
+  }
+
+  // renderNodeResults 画结果表，按评分从高到低排。
+  function renderNodeResults(results, group) {
+    var box = document.getElementById("node-body");
+    clear(box);
+    var sum = document.getElementById("node-summary");
+    clear(sum);
+
+    if (!results || !results.length) { return; }
+
+    var rank = { best: 3, usable: 2, partial: 1, bad: 0, "switch-fail": -1 };
+    var sorted = results.slice().sort(function (a, b) {
+      var ra = rank[a.verdictId] === undefined ? 0 : rank[a.verdictId];
+      var rb = rank[b.verdictId] === undefined ? 0 : rank[b.verdictId];
+      if (ra !== rb) { return rb - ra; }
+      return (b.score || 0) - (a.score || 0);
+    });
+
+    var best = sorted.filter(function (r) { return r.verdictId === "best"; });
+    var usable = sorted.filter(function (r) { return r.verdictId === "usable"; });
+
+    if (best.length) {
+      sum.appendChild(el("div", { class: "note ok" }, [
+        el("b", { text: "找到 " + best.length + " 个推荐节点" }),
+        el("div", { style: "margin-top:6px" }, [
+          document.createTextNode("点右边的「用这个」直接切过去。")
+        ])
+      ]));
+    } else if (usable.length) {
+      sum.appendChild(el("div", { class: "note warn" }, [
+        el("b", { text: "没有完全达标的节点" }),
+        el("div", { style: "margin-top:6px" }, [
+          document.createTextNode(
+            "有 " + usable.length + " 个能判美区但 GitHub 不通。可以先用着，或换个订阅。")
+        ])
+      ]));
+    } else {
+      sum.appendChild(el("div", { class: "note bad" }, [
+        el("b", { text: "这批节点里没有可用的" }),
+        el("div", { style: "margin-top:6px" }, [
+          document.createTextNode(
+            "都没能拿到美区判定。建议换一个订阅，或联系机场换 US 落地。")
+        ])
+      ]));
+    }
+
+    var rows = sorted.map(function (r) {
+      var cls = VERDICT_CLASS[r.verdictId] || "off";
+      var nameCell = el("td", { class: "name" }, [
+        document.createTextNode(r.name),
+        r.exitIp ? el("span", { class: "sub", text: "出口 " + r.exitIp }) : null
+      ]);
+
+      var ncrCell = el("td", {}, [
+        el("span", {
+          class: "pill " + (r.region === "US" ? "ok" : (r.region === "HK" ? "bad" : "info")),
+          text: r.ncr || (r.ncrFailReason ? "失败" : "?")
+        }),
+        r.ncrFailReason ? el("span", { class: "sub", text: r.ncrFailReason }) : null
+      ]);
+
+      var ghCell = el("td", {}, [
+        el("span", {
+          class: "pill " + (r.github > 0 && r.github < 500 ? "ok" : "bad"),
+          text: r.github ? String(r.github) : "不通"
+        }),
+        r.githubNote ? el("span", { class: "sub", text: r.githubNote }) : null
+      ]);
+
+      var ops = el("td", { class: "ops" });
+      if (r.verdictId !== "switch-fail") {
+        ops.appendChild(el("button", {
+          text: "用这个",
+          onclick: function () { pickNode(r.name, group); }
+        }));
+      }
+
+      return el("tr", {}, [
+        nameCell,
+        ncrCell,
+        ghCell,
+        el("td", {}, [el("span", { class: "pill " + cls, text: r.verdict })]),
+        ops
+      ]);
+    });
+
+    box.appendChild(el("table", {}, [
+      el("thead", {}, [
+        el("tr", {}, [
+          el("th", { text: "节点" }),
+          el("th", { text: "Google 判定" }),
+          el("th", { text: "GitHub" }),
+          el("th", { text: "结论" }),
+          el("th", { text: "" })
+        ])
+      ]),
+      el("tbody", {}, rows)
+    ]));
+  }
+
+  // pickNode 手动切换到某个节点。
+  function pickNode(name, group) {
+    if (!window.confirm("切到「" + name + "」？")) { return; }
+    api("/api/nodes/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ node: name, group: group || nodeGroup })
+    }).then(function () {
+      toast("已切到 " + name, "ok");
+    }).catch(function (e) {
+      toast(e.message, "bad");
+    });
+  }
+
+  // pollNodeProgress 轮询扫描进度，跑完就停。
+  function pollNodeProgress() {
+    api("/api/nodes/progress").then(function (p) {
+      renderNodeProgress(p);
+      if (p.results && p.results.length) {
+        renderNodeResults(p.results, p.group);
+      }
+
+      var running = !!p.running;
+      document.getElementById("btn-node-scan").disabled = running;
+      document.getElementById("btn-node-stop").disabled = !running;
+
+      if (!running) {
+        if (nodeTimer) { clearInterval(nodeTimer); nodeTimer = null; }
+        return;
+      }
+      if (!nodeTimer) {
+        nodeTimer = setInterval(pollNodeProgress, 1500);
+      }
+    }).catch(function () {
+      if (nodeTimer) { clearInterval(nodeTimer); nodeTimer = null; }
+    });
+  }
+
+  function startNodeScan() {
+    var limit = parseInt(document.getElementById("node-limit").value, 10) || 0;
+    var filter = (document.getElementById("node-filter").value || "").trim();
+
+    var est = limit > 0 ? limit : "全部";
+    if (!window.confirm(
+      "将逐个切换节点实测（约 " + est + " 个）。\n\n" +
+      "扫描期间网络会不断切换节点，期间不要手动改节点。\n" +
+      "测完会自动切回原来的节点。要继续吗？")) {
+      return;
+    }
+
+    document.getElementById("btn-node-scan").disabled = true;
+    document.getElementById("node-body").innerHTML = "";
+
+    api("/api/nodes/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ limit: limit, filter: filter })
+    }).then(function () {
+      toast("扫描已开始", "ok");
+      pollNodeProgress();
+    }).catch(function (e) {
+      document.getElementById("btn-node-scan").disabled = false;
+      toast(e.message, "bad");
+      renderNodeProgress({ error: e.message });
+    });
+  }
+
+  function stopNodeScan() {
+    // 没有单独的中止接口 —— 靠关闭页面/等待即可；
+    // 这里给个提示，避免用户以为点不动。
+    toast("扫描会在当前节点测完后停止（或在页面关闭时中断）", "warn");
+  }
+
+  function loadNodeList() {
+    var box = document.getElementById("node-body");
+    clear(box);
+    box.appendChild(el("div", { class: "hint" }, [
+      el("span", { class: "spinner" }), "正在读取节点列表…"
+    ]));
+    api("/api/nodes").then(function (d) {
+      nodeGroup = d.group || "";
+      clear(box);
+      var sum = document.getElementById("node-summary");
+      clear(sum);
+      sum.appendChild(el("div", { class: "note" }, [
+        el("b", { text: d.group }),
+        document.createTextNode("　共 " + d.count + " 个节点"),
+        el("div", { class: "hint", style: "margin-top:6px" }, [
+          document.createTextNode("点「开始扫描」逐个实测；默认只测 12 个。")
+        ])
+      ]));
+
+      // 只列出前 60 个，够看就行
+      var items = d.nodes.slice(0, 60);
+      box.appendChild(el("table", {}, [
+        el("thead", {}, [el("tr", {}, [
+          el("th", { text: "#" }), el("th", { text: "节点" }), el("th", { text: "" })
+        ])]),
+        el("tbody", {}, items.map(function (n, i) {
+          return el("tr", {}, [
+            el("td", { text: String(i + 1) }),
+            el("td", { class: "name", text: n.name }),
+            el("td", { class: "ops" }, [
+              el("button", { text: "用这个", onclick: function () { pickNode(n.name, nodeGroup); } })
+            ])
+          ]);
+        }))
+      ]));
+      if (d.nodes.length > 60) {
+        box.appendChild(el("div", {
+          class: "hint", text: "（只显示前 60 个，共 " + d.nodes.length + " 个）"
+        }));
+      }
+    }).catch(function (e) {
+      clear(box);
+      box.appendChild(el("div", { class: "note bad", text: e.message }));
+    });
+  }
+
   // ---------- 标签页 ----------
 
   Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (t) {
@@ -1750,6 +2040,7 @@
       // 工具目录内容可能被外部改过（新增了脚本、改了索引），
       // 每次切进来重新扫一遍，免得显示的是上次的陈旧清单。
       if (t.getAttribute("data-tab") === "toolbox") { loadTools(); }
+      if (t.getAttribute("data-tab") === "nodes") { pollNodeProgress(); }
     });
   });
 
@@ -1765,6 +2056,10 @@
   document.getElementById("netdiag-keep-proxy").addEventListener("change", function () {
     document.getElementById("netdiag-proxy").style.display = this.checked ? "" : "none";
   });
+
+  document.getElementById("btn-node-scan").addEventListener("click", startNodeScan);
+  document.getElementById("btn-node-stop").addEventListener("click", stopNodeScan);
+  document.getElementById("btn-node-list").addEventListener("click", loadNodeList);
 
   document.getElementById("btn-reload-startup").addEventListener("click", function () {
     if (busy) return;

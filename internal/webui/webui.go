@@ -24,6 +24,7 @@ import (
 	"github.com/HMuSeaB/wintuner/internal/elevate"
 	"github.com/HMuSeaB/wintuner/internal/inject"
 	"github.com/HMuSeaB/wintuner/internal/netdiag"
+	"github.com/HMuSeaB/wintuner/internal/nodescan"
 	"github.com/HMuSeaB/wintuner/internal/overlays"
 	"github.com/HMuSeaB/wintuner/internal/shell"
 	"github.com/HMuSeaB/wintuner/internal/tools"
@@ -53,6 +54,11 @@ type Server struct {
 	ln   net.Listener
 	http *http.Server
 
+	// nodeScan 是节点批量测速的状态机。
+	// 挂在 Server 上而不是每次新建：扫描要跑几分钟，
+	// 界面靠轮询同一份状态拿进度。
+	nodeScan *nodescan.Scanner
+
 	mu         sync.Mutex
 	lastActive time.Time
 
@@ -73,6 +79,7 @@ func New(opts Options) (*Server, error) {
 	return &Server{
 		opts:       opts,
 		token:      token,
+		nodeScan:   nodescan.NewScanner(),
 		lastActive: time.Now(),
 		done:       make(chan struct{}),
 	}, nil
@@ -104,6 +111,10 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/tools", s.guard(s.handleTools))
 	mux.HandleFunc("/api/tools/run", s.guard(s.handleToolRun))
 	mux.HandleFunc("/api/netdiag", s.guard(s.handleNetDiag))
+	mux.HandleFunc("/api/nodes", s.guard(s.handleNodes))
+	mux.HandleFunc("/api/nodes/scan", s.guard(s.handleNodeScan))
+	mux.HandleFunc("/api/nodes/progress", s.guard(s.handleNodeProgress))
+	mux.HandleFunc("/api/nodes/select", s.guard(s.handleNodeSelect))
 	mux.HandleFunc("/api/restart-explorer", s.guard(s.handleRestartExplorer))
 	mux.HandleFunc("/api/kill", s.guard(s.handleKill))
 	mux.HandleFunc("/api/elevate", s.guard(s.handleElevate))
@@ -681,6 +692,130 @@ func (s *Server) handleNetDiag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, rep)
+}
+
+// ---------- 节点批量筛选 ----------
+
+// handleNodes 列出可测的策略组与节点。
+func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	cli := nodescan.NewClient("")
+	groups, err := cli.Groups(ctx)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	// 默认组的节点列表也一并给出，省得前端再请求一次
+	group := r.URL.Query().Get("group")
+	nodes, chosen, err := cli.Nodes(ctx, group)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	writeJSON(w, map[string]any{
+		"groups": groups,
+		"group":  chosen,
+		"nodes":  nodes,
+		"count":  len(nodes),
+	})
+}
+
+// nodeScanRequest 是启动扫描的请求。
+type nodeScanRequest struct {
+	Group  string `json:"group"`
+	Filter string `json:"filter"`
+	Limit  int    `json:"limit"`
+	Port   int    `json:"port"`
+	Scheme string `json:"scheme"`
+}
+
+// handleNodeScan 启动批量扫描（立即返回，进度靠轮询）。
+func (s *Server) handleNodeScan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "只接受 POST")
+		return
+	}
+	var req nodeScanRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体无法解析")
+		return
+	}
+	if req.Limit < 0 || req.Limit > 500 {
+		writeErr(w, http.StatusBadRequest, "limit 需在 0-500 之间")
+		return
+	}
+
+	err := s.nodeScan.Scan(nodescan.Options{
+		Group:       req.Group,
+		Filter:      strings.TrimSpace(req.Filter),
+		Limit:       req.Limit,
+		ProxyPort:   req.Port,
+		ProxyScheme: req.Scheme,
+	})
+	if err != nil {
+		// "已有一个扫描在进行中" 属于正常冲突，用 409 让前端好区分
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// handleNodeProgress 返回扫描进度供轮询。
+func (s *Server) handleNodeProgress(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, s.nodeScan.Progress())
+}
+
+// nodeSelectRequest 是手动切换节点的请求。
+type nodeSelectRequest struct {
+	Group string `json:"group"`
+	Node  string `json:"node"`
+}
+
+// handleNodeSelect 把一个组切到指定节点（用户点「用这个」时调）。
+func (s *Server) handleNodeSelect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "只接受 POST")
+		return
+	}
+	var req nodeSelectRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体无法解析")
+		return
+	}
+	if strings.TrimSpace(req.Node) == "" {
+		writeErr(w, http.StatusBadRequest, "缺少节点名")
+		return
+	}
+
+	// 扫描期间不允许手动切 —— 会跟扫描的自动切换打架
+	if s.nodeScan.Running() {
+		writeErr(w, http.StatusConflict, "正在扫描中，请等它跑完再切换")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	cli := nodescan.NewClient("")
+	group := req.Group
+	if group == "" {
+		// 没指定组时，自动挑一个含该节点的组
+		_, chosen, err := cli.Nodes(ctx, "")
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		group = chosen
+	}
+	if err := cli.Select(ctx, group, req.Node); err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "group": group, "node": req.Node})
 }
 
 // runToolRequest 请求运行一个工具脚本。
