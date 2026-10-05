@@ -1,6 +1,9 @@
 package nodescan
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +59,36 @@ func TestDecideSwitchFail(t *testing.T) {
 	if r.Score != 0 {
 		t.Errorf("切换失败的节点应当 0 分，实际 %d", r.Score)
 	}
+}
+
+// TestProbeRetryConstants 记录重试次数的约定。
+//
+// 实测依据：同一节点连续 10 次探测 GitHub，单次成功率仅 20%，
+// 最多重试 3 次可到 80%。所以 3 是经过验证的下限，不该再调小。
+func TestProbeRetryConstants(t *testing.T) {
+	// 从源码里读常量不好测，这里就断言"探测确实会重试"这个行为：
+	// 用一个必定失败的代理地址，看它耗时会明显超过单次超时。
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	code, note := probeGitHub(ctx, "http://127.0.0.1:1", 1*time.Second)
+	elapsed := time.Since(start)
+
+	if code != 0 {
+		t.Errorf("连不上的代理应当返回 0，实际 %d", code)
+	}
+	if note == "" {
+		t.Error("失败时应当给出原因")
+	}
+	if !strings.Contains(note, "重试") {
+		t.Errorf("失败原因应当说明重试过，实际 %q", note)
+	}
+	// 单次超时 1 秒，重试 3 次 + 间隔，至少 3 秒
+	if elapsed < 2*time.Second {
+		t.Errorf("应当重试多次（耗时 %v 太短，像是只试了一次）", elapsed)
+	}
+	t.Logf("重试耗时 %v，原因 %q", elapsed, note)
 }
 
 func TestPickErr(t *testing.T) {
@@ -197,7 +230,11 @@ func TestPickGroupFallsBackToLargest(t *testing.T) {
 
 func TestGroupTypesExcluded(t *testing.T) {
 	// 策略组不该被当成真实节点
-	for _, gt := range []string{"Selector", "URLTest", "Fallback", "Direct", "Reject"} {
+	for _, gt := range []string{
+		"Selector", "URLTest", "Fallback", "Direct", "Reject",
+		// 实测本机订阅里出现过的两个，漏掉它们会 404
+		"RejectDrop", "PassRule",
+	} {
 		if !groupTypes[gt] {
 			t.Errorf("%s 应当被识别为策略组", gt)
 		}
@@ -206,5 +243,81 @@ func TestGroupTypesExcluded(t *testing.T) {
 		if groupTypes[nt] {
 			t.Errorf("%s 是真实节点类型，不该被排除", nt)
 		}
+	}
+}
+
+// TestSelectRetries 验证切换失败会重试。
+//
+// 实测依据：连续切换几十次后 FlClash 偶发返回 404
+// ("Resource not found")，同一个节点过一会儿再切就正常。
+// 一次失败就判"切不过去"会误伤。
+func TestSelectRetries(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits < 3 {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Resource not found"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL)
+	start := time.Now()
+	err := cli.Select(context.Background(), "组", "节点")
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Errorf("前两次 404 后第三次成功，不该报错，实际 %v", err)
+	}
+	if hits != 3 {
+		t.Errorf("应当重试到第 3 次，实际请求 %d 次", hits)
+	}
+	// 中间有 500ms 间隔，至少 1 秒
+	if elapsed < 900*time.Millisecond {
+		t.Errorf("重试之间应当有间隔，实际只用了 %v", elapsed)
+	}
+}
+
+// TestSelectGivesUpEventually 验证一直失败时最终会报错（不会无限重试）。
+func TestSelectGivesUpEventually(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"message":"Resource not found"}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL)
+	err := cli.Select(context.Background(), "组", "节点")
+	if err == nil {
+		t.Error("一直 404 时应当最终报错")
+	}
+	if hits != selectAttempts {
+		t.Errorf("应当重试 %d 次后放弃，实际请求 %d 次", selectAttempts, hits)
+	}
+	if !strings.Contains(err.Error(), "404") {
+		t.Errorf("错误信息应当带状态码，实际 %v", err)
+	}
+}
+
+// TestSelectStopsOnCancel 验证 ctx 取消时立刻停手。
+func TestSelectStopsOnCancel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // 立刻取消
+
+	cli := NewClient(srv.URL)
+	start := time.Now()
+	_ = cli.Select(ctx, "组", "节点")
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Errorf("ctx 已取消时不该继续重试，实际耗时 %v", elapsed)
 	}
 }

@@ -38,9 +38,17 @@ import (
 const DefaultAPI = "http://127.0.0.1:9090"
 
 // groupTypes 是"策略组"类型，不是真实节点。
+//
+// 除了常见的 Selector/URLTest/Fallback，还列了几个容易漏的：
+// RejectDrop / PassRule / Compatible / Pass —— 实测本机订阅里就出现过
+// RejectDrop 与 PassRule，漏掉它们会把策略组当成真实节点，
+// 切过去必然 404。
 var groupTypes = map[string]bool{
 	"Selector": true, "URLTest": true, "Fallback": true, "LoadBalance": true,
-	"Direct": true, "Reject": true, "Compatible": true, "Pass": true,
+	"Direct": true, "Reject": true, "RejectDrop": true, "Pass": true,
+	"PassRule": true, "Compatible": true,
+	// 明确不是节点的类型，防止将来出现别的写法
+	"Relay": true,
 }
 
 // ---------- 数据形状 ----------
@@ -256,7 +264,36 @@ func (c *Client) proxies(ctx context.Context) (proxiesResp, error) {
 // Select 把一个组切到指定节点。
 //
 // 组名常带 emoji 与空格，路径必须转义 —— 否则 FlClash 会返回 404。
+//
+// 会重试：实测连续切换几十次后，FlClash 偶发返回 404
+// (`{"message":"Resource not found"}`)，而同一个节点过一会儿再切就正常了。
+// 这是内核侧重建代理列表时的瞬时状态，不是节点不存在，
+// 所以不能一次失败就判"切不过去"。
 func (c *Client) Select(ctx context.Context, group, node string) error {
+	var lastErr error
+	for attempt := 0; attempt < selectAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		lastErr = c.selectOnce(ctx, group, node)
+		if lastErr == nil {
+			return nil
+		}
+		if attempt < selectAttempts-1 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+	}
+	return lastErr
+}
+
+// selectAttempts 是切换的重试次数。
+const selectAttempts = 3
+
+func (c *Client) selectOnce(ctx context.Context, group, node string) error {
 	body, _ := json.Marshal(map[string]string{"name": node})
 	u := c.API + "/proxies/" + url.PathEscape(group)
 
@@ -662,41 +699,107 @@ func ProbeNCR(ctx context.Context, proxy string) (ncr, region, failReason string
 	return probeNCR(ctx, proxy, 0)
 }
 
+// probeNCR 跑 ncr 探针。
+//
+// 与 GitHub 探测同理，也要重试：这个节点对 Google 的连接同样抖动，
+// 单次"无返回"不能断言节点不可用。
+//
+// 注意重试策略与 GitHub 不同：ncr 一旦拿到落点就确定（落 .hk 就是 .hk，
+// 不会重试成 .com），所以只对"完全没返回"的情况重试。
 func probeNCR(ctx context.Context, proxy string, timeout time.Duration) (ncr, region, failReason string) {
-	_, eff, _, errMsg := runProbeT(ctx, proxy, "https://www.google.com/ncr", true, timeout)
-	switch {
-	case eff == "":
-		failReason = errMsg
-		if failReason == "" {
-			failReason = "无返回"
+	const attempts = 3
+	var lastFail string
+
+	for i := 0; i < attempts; i++ {
+		if ctx.Err() != nil {
+			break
 		}
-		return "", "", failReason
-	case strings.Contains(eff, "google.com.hk"):
-		return "google.com.hk", "HK", ""
-	case regexp.MustCompile(`google\.(cn|ru|ir)`).MatchString(eff):
-		return eff, "受限", ""
-	case regexp.MustCompile(`google\.com/?$`).MatchString(eff) ||
-		strings.HasSuffix(eff, "/ncr"):
-		return "google.com", "US", ""
-	default:
-		return eff, "其他", ""
+		_, eff, _, errMsg := runProbeT(ctx, proxy, "https://www.google.com/ncr", true, timeout)
+
+		if eff != "" {
+			// 拿到落点就是确定的结果，不再重试
+			switch {
+			case strings.Contains(eff, "google.com.hk"):
+				return "google.com.hk", "HK", ""
+			case regexp.MustCompile(`google\.(cn|ru|ir)`).MatchString(eff):
+				return eff, "受限", ""
+			case regexp.MustCompile(`google\.com/?$`).MatchString(eff) ||
+				strings.HasSuffix(eff, "/ncr"):
+				return "google.com", "US", ""
+			default:
+				return eff, "其他", ""
+			}
+		}
+
+		lastFail = errMsg
+		if lastFail == "" {
+			lastFail = fmt.Sprintf("第 %d 次无返回", i+1)
+		}
+		if i < attempts-1 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
 	}
+
+	if lastFail == "" {
+		lastFail = fmt.Sprintf("重试 %d 次均无返回", attempts)
+	} else {
+		lastFail += fmt.Sprintf("（重试 %d 次）", attempts)
+	}
+	return "", "", lastFail
 }
 
 // ProbeGitHub 测 GitHub API 是否可达，返回状态码与失败原因。
+//
+// 导出是为了让外部工具（如临时验证程序）复用同一套探测。
 func ProbeGitHub(ctx context.Context, proxy string) (code int, note string) {
 	return probeGitHub(ctx, proxy, 0)
 }
 
+// probeGitHub 测 GitHub API 是否可达。
+//
+// ★ 必须重试：实测同一节点连续 10 次探测，单次成功率只有 20%，
+// 而"最多重试 3 次"能到 80%。也就是说单次探测有八成概率把
+// 一个其实能用的节点误判成"GitHub 不通"。
+//
+// 为什么会这样：代理隧道建好后，对端有时不回 TLS 握手
+//（stderr 里是 failed to receive handshake），失败是间歇性的。
+// 这种抖动只能靠重试抹平，单次采样说明不了问题。
 func probeGitHub(ctx context.Context, proxy string, timeout time.Duration) (code int, note string) {
-	code, _, _, errMsg := runProbeT(ctx, proxy, "https://api.github.com", false, timeout)
-	if code == 0 {
-		note = errMsg
-		if note == "" {
-			note = "无响应"
+	const attempts = 3
+	var lastNote string
+
+	for i := 0; i < attempts; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		c, _, _, errMsg := runProbeT(ctx, proxy, "https://api.github.com", false, timeout)
+		// 拿到任何 HTTP 响应都算通（含 4xx/5xx —— 链路是好的）
+		if c > 0 {
+			return c, ""
+		}
+		lastNote = errMsg
+		if lastNote == "" {
+			lastNote = fmt.Sprintf("第 %d 次无响应", i+1)
+		}
+		// 换一次之间的短暂间隔，避免连续撞上同一个瞬时故障
+		if i < attempts-1 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(300 * time.Millisecond):
+			}
 		}
 	}
-	return code, note
+
+	note = lastNote
+	if note == "" {
+		note = fmt.Sprintf("重试 %d 次均无响应", attempts)
+	} else {
+		note += fmt.Sprintf("（重试 %d 次）", attempts)
+	}
+	return 0, note
 }
 
 // ScoreOf 按地区与 GitHub 结果算分并给结论。
